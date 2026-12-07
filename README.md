@@ -36,7 +36,9 @@ The search is Kociemba-style two-phase, tuned for short solutions:
 - **Deep pass**: cubes still at 19+ moves get an exact-depth phase-1
   enumeration to depth 13–14 (paths may pass through G1 and re-enter),
   sliced by first move so a budget cut still covers the whole tree, with
-  phase 2 run on the collected candidates in lower-bound order.
+  phase 2 run on the collected candidates in lower-bound order. The deep
+  pass runs on all three axes with budgets scaled to the incumbent length,
+  so the hardest cubes get the largest share of the node budget.
 - **Three axes**: the whole search runs on the UD, RL and FB axes by
   rotating the cube (with colour relabelling) and mapping moves back.
 - All budgets are deterministic node counts — never the clock — so two

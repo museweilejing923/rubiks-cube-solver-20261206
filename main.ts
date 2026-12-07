@@ -998,7 +998,7 @@ function searchDeep(state, nodeBudget, boundLen) {
     if (budgetLeft <= 0) break;
     Tglobal = bestLen - 1;
     collectBound = bestLen;
-    const enumBudget = d1 === 13 ? Math.floor(nodeBudget * 0.58) : Math.floor(budgetLeft * 0.55);
+    const enumBudget = d1 === 13 ? Math.floor(nodeBudget * 0.62) : Math.floor(budgetLeft * 0.55);
     let enumUsed = 0;
     for (let m0 = 0; m0 < 18; m0++) {
       if (enumUsed >= enumBudget || budgetLeft <= 0) break;
@@ -1136,12 +1136,16 @@ function main() {
   }
 
   // Round D: deep phase-1 (depth 13-14) for cubes still at 19+ moves.
+  // v3: larger deep budgets, and a third-axis deep pass for cubes the
+  // first two axes could not pull below 19.
   for (const c of order) {
     if (!c.best || c.best.length < 19) continue;
     const put = (moves) => { c.best = moves; writeSolution(outDir, c.id, moves); };
-    for (let axis = 0; axis < 2; axis++) {
+    for (let axis = 0; axis < 3; axis++) {
       if (c.best.length < 19) break;
-      const budget = c.best.length >= 20 ? (axis === 0 ? 1700000 : 1300000) : 1000000;
+      const budget = c.best.length >= 20
+        ? (axis === 0 ? 2000000 : axis === 1 ? 1700000 : 1400000)
+        : (axis === 2 ? 900000 : 1250000);
       const rot = AXIS_ROT[axis];
       const axisState = rot ? rotateState(c.state, rot) : c.state;
       const res = searchDeep(axisState, budget, c.best.length);
