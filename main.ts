@@ -348,18 +348,69 @@ const PRUNE_TWIST_FLIP = bfsPair(2187, 2048, TWIST_MOVE, FLIP_MOVE, ALL_MOVES);
 const PRUNE_CORNER_SP = bfsPair(40320, 24, CORNER_MOVE, SLICEPERM_MOVE, P2_MOVES);
 const PRUNE_UDEDGE_SP = bfsPair(40320, 24, UDEDGE_MOVE, SLICEPERM_MOVE, P2_MOVES);
 
+// Corner perm x orientation-of-4-cubies projections (closed coordinates).
+function buildCpO4(base) {
+  const delta = new Int8Array(40320 * 18);
+  const cp = new Int8Array(8);
+  for (let c = 0; c < 40320; c++) {
+    permUnrank(c, 8, cp, 0, 0);
+    for (let m = 0; m < 18; m++) {
+      let packed = 0;
+      for (let i = 0; i < 8; i++) {
+        const cub = cp[MOVE_CP[m][i]];
+        if (cub >= base && cub < base + 4) packed |= (MOVE_CO[m][i] & 3) << (2 * (cub - base));
+      }
+      delta[c * 18 + m] = packed;
+    }
+  }
+  const dist = new Uint8Array(40320 * 81).fill(255);
+  const queue = new Int32Array(40320 * 81);
+  let head = 0, tail = 0;
+  dist[0] = 0; queue[tail++] = 0;
+  while (head < tail) {
+    const cur = queue[head++];
+    const c = (cur / 81) | 0, o = cur - c * 81;
+    const d = dist[cur] + 1;
+    const cBase = c * 18;
+    const d0 = o % 3, d1 = ((o / 3) | 0) % 3, d2 = ((o / 9) | 0) % 3, d3 = (o / 27) | 0;
+    for (let m = 0; m < 18; m++) {
+      const pk = delta[cBase + m];
+      const o2 = ((d0 + (pk & 3)) % 3) + 3 * ((d1 + ((pk >> 2) & 3)) % 3) + 9 * ((d2 + ((pk >> 4) & 3)) % 3) + 27 * ((d3 + ((pk >> 6) & 3)) % 3);
+      const nxt = CORNER_MOVE[cBase + m] * 81 + o2;
+      if (dist[nxt] === 255) { dist[nxt] = d; queue[tail++] = nxt; }
+    }
+  }
+  for (let i = 0; i < dist.length; i++) if (dist[i] === 255) dist[i] = 0;
+  return { dist, delta };
+}
+const O4A = buildCpO4(0);
+const O4B = buildCpO4(4);
+const PRUNE_CP_O4A = O4A.dist, PRUNE_CP_O4B = O4B.dist;
+function o4Next(o, pk) {
+  return ((o % 3) + (pk & 3)) % 3 + 3 * ((((o / 3) | 0) % 3) + ((pk >> 2) & 3)) % 3 + 9 * ((((o / 9) | 0) % 3) + ((pk >> 4) & 3)) % 3 + 27 * (((o / 27) | 0) + ((pk >> 6) & 3)) % 3;
+}
+function o4Of(cpArr, coArr, base) {
+  let o = 0;
+  for (let i = 0; i < 8; i++) {
+    const cub = cpArr[i];
+    if (cub >= base && cub < base + 4) o += coArr[i] * POW3[cub - base];
+  }
+  return o;
+}
+
+
 // Exact phase-2 distance ball around the solved state, in a hash table.
 // BFS levels are added while the state count stays under the cap; states
 // outside the ball fall back to the projection tables. Keys are stored
 // split (corner/edge part in 32 bits, slice perm in a byte) to keep the
 // table small.
-const BALL_BITS = 22;
+const BALL_BITS = 23;
 const BALL_SIZE = 1 << BALL_BITS;
 const BALL_MASK = BALL_SIZE - 1;
 const BALL_KEYS = new Uint32Array(BALL_SIZE); // (cp*40320+ep)+1, 0 = empty
 const BALL_SP = new Uint8Array(BALL_SIZE);
 const BALL_DIST = new Uint8Array(BALL_SIZE);
-const BALL_CAP = 3100000;
+const BALL_CAP = 6500000;
 let BALL_DEPTH = 0;
 function ballSlot(cp, ep, sp) {
   const key3 = cp * 40320 + ep;
@@ -376,7 +427,7 @@ function ballSlot(cp, ep, sp) {
   for (let depth = 1; depth <= 12; depth++) {
     // Stop before a level that would push the table past its cap: a level
     // adds at most ~4 new states per frontier state at these depths.
-    if (total + frontier.length * 4 > BALL_CAP) break;
+    if (total + Math.floor(frontier.length * 3.4) > BALL_CAP) break;
     const next = [];
     for (const key of frontier) {
       const sp = key % 24;
@@ -412,7 +463,7 @@ const h1 = (tw, fl, sl) => Math.max(
 // Exact phase-1 distance ball around the G1 coordinate (complete BFS levels
 // up to a predictive cap). Probed once per search node at entry, where the
 // exact distance prunes whole subtrees; children use the cheap projections.
-const B1_BITS = 21;
+const B1_BITS = 22;
 const B1_SIZE = 1 << B1_BITS;
 const B1_MASK = B1_SIZE - 1;
 const B1_KEYS = new Uint32Array(B1_SIZE); // key+1 (key < 2^31), 0 = empty
@@ -429,8 +480,8 @@ function ball1Slot(tw, fl, sl, key) {
   B1_KEYS[ball1Slot(0, 0, 0, 0)] = 1;
   B1_DIST[ball1Slot(0, 0, 0, 0)] = 0;
   let total = 1;
-  for (let depth = 1; depth <= 7; depth++) {
-    if (total + frontier.length * 10 > 1500000) break;
+  for (let depth = 1; depth <= 8; depth++) {
+    if (total + frontier.length * 6 > 3000000) break;
     const next = [];
     for (const key of frontier) {
       const sl = key % 495;
@@ -460,7 +511,7 @@ function h1Exact(tw, fl, sl, proj) {
   if (proj > B1_DEPTH) return proj;
   const key = (tw * 2048 + fl) * 495 + sl;
   const slot = ball1Slot(tw, fl, sl, key);
-  return B1_KEYS[slot] === key + 1 ? B1_DIST[slot] : proj;
+  return B1_KEYS[slot] === key + 1 ? B1_DIST[slot] : B1_DEPTH + 1;
 }
 function h2proj(cp, ep, sp) {
   const a = PRUNE_CORNER_SP[cp * 24 + sp];
@@ -490,7 +541,7 @@ function ball3Slot(key) {
   B3_DIST[ball3Slot(0)] = 0;
   let total = 1;
   for (let depth = 1; depth <= 10; depth++) {
-    if (total + frontier.length * 7 > 3100000) break;
+    if (total + frontier.length * 5 > 3200000) break;
     const next = [];
     for (const key of frontier) {
       const ep = key % 40320;
@@ -514,14 +565,16 @@ function ball3Slot(key) {
 // Entry heuristic for phase 2: projections, lifted by the exact balls.
 function h2(cp, ep, sp, proj) {
   let h = proj;
-  if (h <= 6) {
+  if (h <= B3_DEPTH) {
     const key3 = cp * 40320 + ep;
     const slot3 = ball3Slot(key3);
-    if (B3_KEYS[slot3] === key3 + 1 && B3_DIST[slot3] > h) h = B3_DIST[slot3];
+    if (B3_KEYS[slot3] === key3 + 1) { if (B3_DIST[slot3] > h) h = B3_DIST[slot3]; }
+    else if (B3_DEPTH + 1 > h) h = B3_DEPTH + 1;
   }
-  if (h <= 5) {
+  if (h <= BALL_DEPTH) {
     const slot = ballSlot(cp, ep, sp);
     if (BALL_KEYS[slot] === cp * 40320 + ep + 1 && BALL_SP[slot] === sp) return BALL_DIST[slot];
+    if (BALL_DEPTH + 1 > h) h = BALL_DEPTH + 1;
   }
   return h;
 }
@@ -538,7 +591,8 @@ let bestMoves = null;
 let budgetLeft = 0;
 let budgetStopAt = 0;
 let seenG1 = new Set();
-let collectBound = 26; // candidates with d1+lb2-2 >= collectBound are skipped
+let collectBound = 26; // candidates with d1+lb2-MERGE_ALLOW >= collectBound are skipped
+let MERGE_ALLOW = 2;
 
 // Merge adjacent same-face moves (power 0/1/2 = 1/2/3 clockwise quarters).
 function simplifyMoves(moves) {
@@ -569,6 +623,7 @@ function evaluateMerge(cand, sol) {
   for (let i = 0; i < cand.d1; i++) full.push(POOL_PATHS[cand.off + i]);
   for (let i = 0; i < sol.length; i++) full.push(sol[i]);
   const simp = simplifyMoves(full);
+  if (simp.length < candBestTotal) candBestTotal = simp.length;
   if (simp.length < bestLen) {
     bestLen = simp.length;
     bestMoves = simp;
@@ -587,25 +642,64 @@ const CH2 = Array.from({ length: 64 }, () => ({
 let hunting = false;
 let huntLeft = 0;
 let nextBound = Infinity; // smallest f that exceeded the current IDA bound
+let candLastFace = -1;
+let candNodeCap = 60000;
+let candNodesUsed = 0;
+let candBestTotal = 100;
+let curCand = null;
+let mergeableFound = false;
+const CAND_ERR = { cand: true };
+function ballDescent(cp, ep, sp, dd, out) {
+  let c = cp, e = ep, s = sp;
+  for (let k = dd; k > 0; k--) {
+    let advanced = false;
+    for (const m of P2_MOVES) {
+      const nc = CORNER_MOVE[c * 18 + m];
+      const ne = UDEDGE_MOVE[e * 18 + m];
+      const ns = SLICEPERM_MOVE[s * 18 + m];
+      const slot = ballSlot(nc, ne, ns);
+      if (BALL_KEYS[slot] === nc * 40320 + ne + 1 && BALL_SP[slot] === ns && BALL_DIST[slot] === k - 1) {
+        out.push(m);
+        c = nc; e = ne; s = ns;
+        advanced = true;
+        break;
+      }
+    }
+    if (!advanced) return false;
+  }
+  return true;
+}
 function dfs2(depth, bound, cp, ep, sp, projH, prevFace, prevAxis, d1) {
   if (--budgetLeft <= budgetStopAt) throw BUDGET_ERR;
+  if (++candNodesUsed > candNodeCap) throw CAND_ERR;
   if (hunting && --huntLeft < 0) return true;
   const h = h2(cp, ep, sp, projH);
   if (depth + h > bound) {
     if (depth + h < nextBound) nextBound = depth + h;
     return false;
   }
-  if (h === 0) {
-    // Collect this phase-2 solution; keep searching briefly for solutions
-    // with a different first move (they merge differently at the boundary).
-    const first = depth > 0 ? PATH2[0] : -1;
-    if (!collectFirsts.has(first)) {
-      collectFirsts.add(first);
-      collectSols.push(PATH2.slice(0, depth));
+  const slot = ballSlot(cp, ep, sp);
+  if (BALL_KEYS[slot] === cp * 40320 + ep + 1 && BALL_SP[slot] === sp) {
+    const dd = BALL_DIST[slot];
+    if (depth + dd <= bound) {
+      const sol = [];
+      for (let i = 0; i < depth; i++) sol.push(PATH2[i]);
+      if (ballDescent(cp, ep, sp, dd, sol)) {
+        const first = sol.length > 0 ? sol[0] : -1;
+        const second = sol.length > 1 ? sol[1] : -1;
+        const pairKey = (first + 1) * 19 + (second + 1);
+        if (!collectFirsts.has(pairKey)) {
+          collectFirsts.add(pairKey);
+          collectSols.push(sol);
+          evaluateMerge(curCand, sol);
+          if (first >= 0 && FACE_OF[first] === candLastFace) mergeableFound = true;
+        }
+        if (collectFirsts.size >= 6) return true;
+        if (mergeableFound && collectFirsts.size >= 2) return true;
+        if (!hunting) { hunting = true; huntLeft = 3000; }
+        return false;
+      }
     }
-    if (collectFirsts.size >= 4) return true;
-    if (!hunting) { hunting = true; huntLeft = 3000; }
-    return false;
   }
   if (depth === bound) return false;
   const ch = CH2[depth];
@@ -628,7 +722,6 @@ function dfs2(depth, bound, cp, ep, sp, projH, prevFace, prevAxis, d1) {
     ch.b[g][bn[g]++] = n;
     n++;
   }
-  // Visit descending children first (nh < h), then level, then ascending.
   for (let g = 0; g < 3; g++) {
     for (let k = 0; k < bn[g]; k++) {
       const i = ch.b[g][k];
@@ -656,9 +749,10 @@ function collectCandidate(d1, cp) {
   for (let i = 0; i < 4; i++) SP4[i] = EP[8 + i] - 8;
   const sp = permRank(SP4, 4, 0);
   const lb2 = h2(cp, ep, sp, h2proj(cp, ep, sp));
-  if (d1 + lb2 - 2 >= collectBound) return;
+  if (d1 + lb2 - MERGE_ALLOW >= collectBound) return;
   const lastMove = d1 > 0 ? PATH1[d1 - 1] + 1 : 0;
-  const key = ((cp * 40320 + ep) * 24 + sp) * 19 + lastMove;
+  const prevMove = d1 > 1 ? PATH1[d1 - 2] + 1 : 0;
+  const key = (((cp * 40320 + ep) * 24 + sp) * 19 + lastMove) * 19 + prevMove;
   if (seenG1.has(key)) return;
   seenG1.add(key);
   const off = poolPathUsed;
@@ -673,6 +767,7 @@ function collectCandidate(d1, cp) {
 const CH1 = Array.from({ length: 64 }, () => ({
   m: new Int8Array(18), tw: new Int16Array(18), fl: new Int16Array(18),
   sl: new Int16Array(18), cp: new Int32Array(18), h: new Int8Array(18),
+  o4a: new Int8Array(18), o4b: new Int8Array(18),
   b: [new Int8Array(18), new Int8Array(18), new Int8Array(18)],
 }));
 // All-move distances for corner perm / UD-edge perm alone: any solution's
@@ -697,11 +792,11 @@ function bfsCoordAll(moveTable) {
 const CORNER_ALL = bfsCoordAll(CORNER_MOVE);
 const UDEDGE_ALL = bfsCoordAll(UDEDGE_MOVE);
 
-function dfs1(depth, limit, tw, fl, sl, cp, ep8, projH, prevFace, prevAxis) {
+function dfs1(depth, limit, tw, fl, sl, cp, ep8, projH, prevFace, prevAxis, o4a, o4b) {
   if (--budgetLeft <= budgetStopAt) throw BUDGET_ERR;
   const h = h1Exact(tw, fl, sl, projH);
   if (depth + h > limit) return;
-  if (depth + Math.max(h, CORNER_ALL[cp], UDEDGE_ALL[ep8]) - 2 >= boundLenGlobal) return;
+  if (depth + Math.max(h, PRUNE_CP_O4A[cp * 81 + o4a], PRUNE_CP_O4B[cp * 81 + o4b]) - 2 >= boundLenGlobal) return;
   if (h === 0) { collectCandidate(depth, cp); return; }
   if (depth === limit) return;
   const ch = CH1[depth];
@@ -718,6 +813,8 @@ function dfs1(depth, limit, tw, fl, sl, cp, ep8, projH, prevFace, prevAxis) {
     if (depth + 1 + nh > limit) continue;
     ch.m[n] = m; ch.tw[n] = ntw; ch.fl[n] = nfl; ch.sl[n] = nsl;
     ch.cp[n] = CORNER_MOVE[cp * 18 + m]; ch.h[n] = nh;
+    ch.o4a[n] = o4Next(o4a, O4A.delta[cp * 18 + m]);
+    ch.o4b[n] = o4Next(o4b, O4B.delta[cp * 18 + m]);
     const g = nh < h ? 0 : nh === h ? 1 : 2;
     ch.b[g][bn[g]++] = n;
     n++;
@@ -727,8 +824,52 @@ function dfs1(depth, limit, tw, fl, sl, cp, ep8, projH, prevFace, prevAxis) {
     for (let k = 0; k < bn[g]; k++) {
       const i = ch.b[g][k];
       PATH1[depth] = ch.m[i];
-      dfs1(depth + 1, limit, ch.tw[i], ch.fl[i], ch.sl[i], ch.cp[i], UDEDGE_MOVE[ep8 * 18 + ch.m[i]], ch.h[i], FACE_OF[ch.m[i]], AXIS_OF[ch.m[i]]);
+      dfs1(depth + 1, limit, ch.tw[i], ch.fl[i], ch.sl[i], ch.cp[i], UDEDGE_MOVE[ep8 * 18 + ch.m[i]], ch.h[i], FACE_OF[ch.m[i]], AXIS_OF[ch.m[i]], ch.o4a[i], ch.o4b[i]);
     }
+  }
+}
+
+function runPhase2Pool() {
+  pool.sort((a, b) => (a.d1 + a.lb2) - (b.d1 + b.lb2) || a.d1 - b.d1);
+  try {
+    for (const cand of pool) {
+      if (bestLen <= 14) break;
+      if (cand.d1 + cand.lb2 - MERGE_ALLOW >= bestLen) continue;
+      // Phase-2 length that could still improve: bestLen-d1, plus one extra
+      // because a boundary merge can save a move.
+      const need = Math.min(bestLen - cand.d1 + MERGE_ALLOW - 1, 26);
+      const key = (cand.cp * 40320 + cand.ep) * 24 + cand.sp;
+      const cached = P2CACHE.get(key);
+      if (cached && cached.bound >= need) {
+        for (const sol of cached.sols) evaluateMerge(cand, sol);
+        continue;
+      }
+      collectSols = cached ? cached.sols.slice() : [];
+      collectFirsts = new Set(collectSols.map((s) => ((s.length ? s[0] : -1) + 1) * 19 + ((s.length > 1 ? s[1] : -1) + 1)));
+      candLastFace = cand.d1 > 0 ? FACE_OF[POOL_PATHS[cand.off + cand.d1 - 1]] : -1;
+      candNodesUsed = 0;
+      curCand = cand;
+      candBestTotal = bestLen;
+      for (const sol of collectSols) evaluateMerge(cand, sol);
+      let provenBound = cand.lb2 - 1;
+      try {
+        for (let d2 = cand.lb2; d2 <= need;) {
+          hunting = false;
+          mergeableFound = collectSols.some((s) => s.length > 0 && FACE_OF[s[0]] === candLastFace);
+          nextBound = Infinity;
+          dfs2(0, d2, cand.cp, cand.ep, cand.sp, cand.lb2, -1, -1, cand.d1);
+          provenBound = d2;
+          if (bestLen <= cand.d1 + cand.lb2 - MERGE_ALLOW) break;
+          if (d2 + 1 - MERGE_ALLOW >= candBestTotal) break;
+          d2 = nextBound === Infinity ? d2 + 1 : Math.max(d2 + 1, nextBound);
+        }
+      } catch (e) {
+        if (e !== CAND_ERR) throw e;
+      }
+      P2CACHE.set(key, { bound: provenBound, sols: collectSols });
+    }
+  } catch (e) {
+    if (e !== BUDGET_ERR) throw e;
   }
 }
 
@@ -752,44 +893,138 @@ function searchAxis(state, nodeBudget, boundLen, limit) {
   try {
     // Enumeration is capped so phase 2 always keeps the rest of the budget;
     // the phase-1 tree at limit 12 stays well under the cap.
-    const enumCap = Math.min(1150000, Math.floor(nodeBudget * 0.45));
+    const enumCap = Math.min(1400000, Math.floor(nodeBudget * 0.55));
     budgetStopAt = nodeBudget - enumCap;
-    dfs1(0, limit, tw0, fl0, sl0, cp0, permRank(state.ep, 8, 0), h1(tw0, fl0, sl0), -1, -1);
+    dfs1(0, limit, tw0, fl0, sl0, cp0, permRank(state.ep, 8, 0), h1(tw0, fl0, sl0), -1, -1, o4Of(state.cp, state.co, 0), o4Of(state.cp, state.co, 4));
   } catch (e) {
     if (e !== BUDGET_ERR && e !== POOL_ERR) throw e;
   }
   budgetStopAt = 0;
-  pool.sort((a, b) => (a.d1 + a.lb2) - (b.d1 + b.lb2) || a.d1 - b.d1);
-  try {
-    for (const cand of pool) {
-      if (bestLen <= 14) break;
-      if (cand.d1 + cand.lb2 - 2 >= bestLen) continue;
-      // Phase-2 length that could still improve: bestLen-d1, plus one extra
-      // because a boundary merge can save a move.
-      const need = Math.min(bestLen - cand.d1 + 1, 26);
-      const key = (cand.cp * 40320 + cand.ep) * 24 + cand.sp;
-      const cached = P2CACHE.get(key);
-      if (cached && cached.bound >= need) {
-        for (const sol of cached.sols) evaluateMerge(cand, sol);
-        continue;
-      }
-      collectSols = cached ? cached.sols.slice() : [];
-      collectFirsts = new Set(collectSols.map((s) => (s.length ? s[0] : -1)));
-      // IDA* on the phase-2 length from the lower bound up to `need`,
-      // jumping each round to the smallest f that exceeded the last bound.
-      for (let d2 = cand.lb2; d2 <= need;) {
-        hunting = false;
-        nextBound = Infinity;
-        const before = collectSols.length;
-        dfs2(0, d2, cand.cp, cand.ep, cand.sp, cand.lb2, -1, -1, cand.d1);
-        for (let i = before; i < collectSols.length; i++) evaluateMerge(cand, collectSols[i]);
-        if (bestLen <= cand.d1 + cand.lb2 - 2) break;
-        d2 = nextBound === Infinity ? d2 + 1 : Math.max(d2 + 1, nextBound);
-      }
-      P2CACHE.set(key, { bound: need, sols: collectSols });
+  try { runPhase2Pool(); } catch (e) { if (e !== BUDGET_ERR) throw e; }
+  return { moves: bestMoves, len: bestLen, used: nodeBudget - Math.max(0, budgetLeft) };
+}
+
+
+// ---- deep search: exact-depth phase-1 enumeration to depth 13-14 ----
+const CH1M = new Int8Array(64 * 18);
+const CH1TW = new Int16Array(64 * 18);
+const CH1FL = new Int16Array(64 * 18);
+const CH1SL = new Int16Array(64 * 18);
+const CH1CP = new Int32Array(64 * 18);
+const CH1LB = new Int8Array(64 * 18);
+const CH1NH = new Int8Array(64 * 18);
+const CH1O4A = new Int8Array(64 * 18);
+const CH1O4B = new Int8Array(64 * 18);
+const BKT = new Int8Array(64 * 16 * 18);
+let Tglobal = 100;
+function dfsDeep(depth, d1Target, tw, fl, sl, cp, projH, prevFace, prevAxis, o4a, o4b) {
+  if (--budgetLeft <= budgetStopAt) throw BUDGET_ERR;
+  const h = h1Exact(tw, fl, sl, projH);
+  if (depth + h > d1Target) return;
+  if (depth === d1Target) { if (h === 0) collectCandidate(depth, cp); return; }
+  const base = depth * 18;
+  const twB = tw * 18, flB = fl * 18, slB = sl * 18, cpB = cp * 18;
+  const rem = d1Target - depth - 1;
+  const tLim = Tglobal - depth - 1;
+  let n = 0;
+  for (let m = 0; m < 18; m++) {
+    const face = FACE_OF[m], axis = AXIS_OF[m];
+    if (face === prevFace) continue;
+    if (axis === prevAxis && face < prevFace) continue;
+    const ntw = TWIST_MOVE[twB + m];
+    const nsl = SLICE_MOVE[slB + m];
+    let nh = PRUNE_TWIST_SLICE[ntw * 495 + nsl];
+    if (nh > rem) continue;
+    const nfl = FLIP_MOVE[flB + m];
+    const fs = PRUNE_FLIP_SLICE[nfl * 495 + nsl];
+    if (fs > nh) nh = fs;
+    if (nh > rem) continue;
+    const tf = PRUNE_TWIST_FLIP[ntw * 2048 + nfl];
+    if (tf > nh) nh = tf;
+    if (nh > rem) continue;
+    if (nh <= B1_DEPTH) {
+      const bkey = (ntw * 2048 + nfl) * 495 + nsl;
+      const bslot = ball1Slot(ntw, nfl, nsl, bkey);
+      const ex = B1_KEYS[bslot] === bkey + 1 ? B1_DIST[bslot] : B1_DEPTH + 1;
+      if (ex > rem) continue;
+      if (ex > nh) nh = ex;
     }
-  } catch (e) {
-    if (e !== BUDGET_ERR) throw e;
+    const ncp = CORNER_MOVE[cpB + m];
+    const no4a = o4Next(o4a, O4A.delta[cpB + m]);
+    const no4b = o4Next(o4b, O4B.delta[cpB + m]);
+    let nlb = PRUNE_CP_O4A[ncp * 81 + no4a];
+    const lbB = PRUNE_CP_O4B[ncp * 81 + no4b];
+    if (lbB > nlb) nlb = lbB;
+    if (nh > nlb) nlb = nh;
+    if (nlb > tLim) continue;
+    CH1M[base + n] = m; CH1TW[base + n] = ntw; CH1FL[base + n] = nfl;
+    CH1SL[base + n] = nsl; CH1CP[base + n] = ncp; CH1LB[base + n] = nlb; CH1NH[base + n] = nh;
+    CH1O4A[base + n] = no4a; CH1O4B[base + n] = no4b;
+    n++;
+  }
+  const bn = new Int8Array(16);
+  const bktBase = depth * 288;
+  for (let i = 0; i < n; i++) {
+    const lb = CH1LB[base + i] > 15 ? 15 : CH1LB[base + i];
+    BKT[bktBase + lb * 18 + bn[lb]++] = i;
+  }
+  for (let lb = 0; lb < 16; lb++) {
+    for (let k = 0; k < bn[lb]; k++) {
+      const i = BKT[bktBase + lb * 18 + k];
+      PATH1[depth] = CH1M[base + i];
+      dfsDeep(depth + 1, d1Target, CH1TW[base + i], CH1FL[base + i], CH1SL[base + i], CH1CP[base + i], CH1NH[base + i], FACE_OF[CH1M[base + i]], AXIS_OF[CH1M[base + i]], CH1O4A[base + i], CH1O4B[base + i]);
+    }
+  }
+}
+function searchDeep(state, nodeBudget, boundLen) {
+  MERGE_ALLOW = 4;
+  candNodeCap = 40000;
+  bestLen = boundLen;
+  boundLenGlobal = boundLen;
+  bestMoves = null;
+  P2CACHE.clear();
+  budgetLeft = nodeBudget;
+  budgetStopAt = 0;
+  seenG1 = new Set();
+  pool = [];
+  poolPathUsed = 0;
+  EP0.set(state.ep);
+  const tw0 = twistOf(state.co), fl0 = flipOf(state.eo), sl0 = sliceOf(state.ep);
+  const cp0 = permRank(state.cp, 8, 0);
+  const hRoot = h1(tw0, fl0, sl0);
+  const o4a0 = o4Of(state.cp, state.co, 0), o4b0 = o4Of(state.cp, state.co, 4);
+  for (const d1 of [13, 14]) {
+    if (d1 - MERGE_ALLOW >= bestLen) break;
+    if (budgetLeft <= 0) break;
+    Tglobal = bestLen - 1;
+    collectBound = bestLen;
+    const enumBudget = d1 === 13 ? Math.floor(nodeBudget * 0.58) : Math.floor(budgetLeft * 0.55);
+    let enumUsed = 0;
+    for (let m0 = 0; m0 < 18; m0++) {
+      if (enumUsed >= enumBudget || budgetLeft <= 0) break;
+      const fair = Math.floor((enumBudget - enumUsed) / (18 - m0));
+      budgetStopAt = budgetLeft - fair;
+      const beforeSlice = nodeBudget - budgetLeft;
+      const ntw = TWIST_MOVE[tw0 * 18 + m0];
+      const nfl = FLIP_MOVE[fl0 * 18 + m0];
+      const nsl = SLICE_MOVE[sl0 * 18 + m0];
+      const ncp = CORNER_MOVE[cp0 * 18 + m0];
+      const nh = h1(ntw, nfl, nsl);
+      if (1 + nh <= d1) {
+        PATH1[0] = m0;
+        try {
+          dfsDeep(1, d1, ntw, nfl, nsl, ncp, nh, FACE_OF[m0], AXIS_OF[m0], o4Next(o4a0, O4A.delta[cp0 * 18 + m0]), o4Next(o4b0, O4B.delta[cp0 * 18 + m0]));
+        } catch (e) {
+          if (e !== BUDGET_ERR && e !== POOL_ERR) throw e;
+        }
+      }
+      enumUsed += (nodeBudget - budgetLeft) - beforeSlice;
+    }
+    budgetStopAt = d1 === 13 ? Math.floor(budgetLeft * 0.2) : 0;
+    try { runPhase2Pool(); } catch (e) { if (e !== BUDGET_ERR) throw e; }
+    budgetStopAt = 0;
+    pool = [];
+    poolPathUsed = 0;
   }
   return { moves: bestMoves, len: bestLen, used: nodeBudget - Math.max(0, budgetLeft) };
 }
@@ -898,6 +1133,27 @@ function main() {
   for (const c of order) {
     const put = (moves) => { c.best = moves; writeSolution(outDir, c.id, moves); };
     searchCubeAxis(c.state, 2, AXIS_BUDGETS[2], c.best, put);
+  }
+
+  // Round D: deep phase-1 (depth 13-14) for cubes still at 19+ moves.
+  for (const c of order) {
+    if (!c.best || c.best.length < 19) continue;
+    const put = (moves) => { c.best = moves; writeSolution(outDir, c.id, moves); };
+    for (let axis = 0; axis < 2; axis++) {
+      if (c.best.length < 19) break;
+      const budget = c.best.length >= 20 ? (axis === 0 ? 1700000 : 1300000) : 1000000;
+      const rot = AXIS_ROT[axis];
+      const axisState = rot ? rotateState(c.state, rot) : c.state;
+      const res = searchDeep(axisState, budget, c.best.length);
+      if (res.moves) {
+        let mapped = res.moves;
+        if (rot) {
+          const map = axisFaceMap(rot);
+          mapped = simplifyMoves(res.moves.map((m) => map[(m / 3) | 0] * 3 + (m % 3)));
+        }
+        if (mapped.length < c.best.length) put(mapped);
+      }
+    }
   }
 }
 
